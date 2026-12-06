@@ -10,7 +10,7 @@ from typing import Sequence
 from dotenv import load_dotenv
 import torch
 
-from src.decoding.constrained_llm import load_shared_hf_causal_lm
+from src.decoding.constrained_llm import get_hf_stop_token_ids, load_shared_hf_causal_lm
 from src.decoding.kg_trie import format_reasoning_path
 from src.utils.device import get_device
 from src.utils.types import ReasoningOutput, SubgraphData, Triple
@@ -93,7 +93,9 @@ class FinalAnswerReasoner:
                 "content": (
                     "You are a precise Knowledge Graph Question Answering assistant. "
                     "Use the provided Knowledge Graph reasoning paths to answer the question. "
-                    "Return ONLY the concise final answer entity or value without extra commentary."
+                    "Copy the exact entity name(s) as they appear in the paths whenever applicable. "
+                    "If multiple entities in the paths validly answer the question, list them "
+                    "separated by ' | '. Return ONLY the concise entity name(s) without extra commentary."
                 ),
             },
             {
@@ -108,14 +110,20 @@ class FinalAnswerReasoner:
 
     @staticmethod
     def _clean_generated_answer(raw_text: str) -> str:
-        """Strip boilerplate prefixes and keep the concise entity answer line."""
+        """Strip boilerplate prefixes and keep concise entity answer(s) (preserving ' | ')."""
         cleaned = raw_text.strip()
         marker = "final answer:"
         if marker in cleaned.lower():
             idx = cleaned.lower().rfind(marker) + len(marker)
             cleaned = cleaned[idx:].strip()
         lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-        return lines[0].strip(" .\"'") if lines else "Unknown"
+        if not lines:
+            return "Unknown"
+        first_line = lines[0].strip(" .\"'")
+        if "|" in first_line:
+            parts = [p.strip(" .\"'") for p in first_line.split("|") if p.strip(" .\"'")]
+            return " | ".join(dict.fromkeys(parts)) if parts else "Unknown"
+        return first_line or "Unknown"
 
     def _deduce_with_hf(
         self,
@@ -146,7 +154,7 @@ class FinalAnswerReasoner:
                 do_sample=self.temperature > 0.0,
                 temperature=self.temperature if self.temperature > 0.0 else None,
                 pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id,
+                eos_token_id=get_hf_stop_token_ids(tokenizer, model),
             )
 
         decoded = tokenizer.decode(output_ids[0, prompt_len:], skip_special_tokens=True)

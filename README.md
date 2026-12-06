@@ -26,20 +26,22 @@ A 3-stage hybrid **Knowledge Graph Question Answering (KGQA)** research pipeline
            ▼
   ┌───────────────────────────────────────────────────────────────────┐
   │ Stage 3: Graph-Constrained Decoding (`src/decoding/`)             │
-  │  • Prefix `KGTrie` + HF `KGTrieLogitsProcessor` (-inf masking)    │
-  │  • `Llama-3-8B` faithful path generation -> `GPT-4o-mini` answer  │
+  │  • BFS path indexing + Prefix `KGTrie` + `KGTrieLogitsProcessor`  │
+  │  • Shared `Meta-Llama-3-8B-Instruct` constrained path & QA        │
   └───────────────────────────────────────────────────────────────────┘
            │  ReasoningOutput (Generated KG paths, final answer, ms)
            ▼
-  [Evaluation (`src/evaluation/metrics.py`)]
-  Hit@1 | F1 | Faithful Reasoning Ratio | Answer-Path Recall | Latency
+  [Evaluation & Error Analysis (`src/evaluation/`, `scripts/analyze_errors.py`)]
+  Hit@1 | F1 | Faithful Reasoning Ratio | Answer-Path Recall | Trie Size | Latency
 ```
 
-### Strict Subgraph Interface (`src/utils/types.py`)
-All modules communicate exclusively through shared `@dataclass` contracts so team members can develop and test stages independently:
-- `Triple(head, relation, tail)`
-- `SubgraphData(question_id, question, q_entities, a_entities, triples)` with `.to_networkx() -> nx.DiGraph`
-- `ReasoningOutput(question_id, generated_paths, final_answer, latency_ms)`
+### Evaluated Methods (`ALL_MODES`)
+- **`llm_only_zero_shot`**: Parametric `Llama-3-8B-Instruct` without KG access (zero-shot).
+- **`llm_only_cot`**: Parametric `Llama-3-8B-Instruct` structured Chain-of-Thought without KG.
+- **`standard_rag`**: Top-$k$ SentenceBERT triple retrieval + unconstrained `Llama-3-8B-Instruct` path & answer generation.
+- **`rog`**: Reasoning on Graphs (unconstrained LLM relation-path planning + KG path grounding + answer deduction).
+- **`full_gcr`**: Full-KG Graph-Constrained Reasoning (`KGTrie` over unpruned $L$-hop BFS paths without PCST).
+- **`hybrid` *(Ours)***: PCST subgraph pruning + localized `KGTrie` constrained beam decoding + grounded answer deduction.
 
 ---
 
@@ -47,92 +49,79 @@ All modules communicate exclusively through shared `@dataclass` contracts so tea
 
 ```text
 kl-hybrid-gcr/
-├── .gitignore
-├── README.md
-├── environment.yml
-├── requirements.txt
 ├── configs/
-│   └── default.yaml
+│   └── default.yaml           # PCST, KGTrie, Llama-3-8B, and baseline hyperparameters
+├── notebooks/
+│   └── colab_runner.ipynb     # One-click Google Colab GPU runner (crash-safe to Drive)
 ├── src/
-│   ├── __init__.py
-│   ├── utils/
-│   │   ├── __init__.py
-│   │   ├── device.py          # Hardware-agnostic device selection (CUDA -> MPS -> CPU)
-│   │   └── types.py           # Shared dataclasses for the Subgraph Interface
-│   ├── acquisition/
-│   │   ├── __init__.py
-│   │   ├── dataset_loader.py  # WebQSP / CWQ loader (Hugging Face datasets)
-│   │   ├── sparql_client.py   # Live Wikidata L-hop SPARQL acquisition
-│   │   └── visualizer.py      # NetworkX & PyVis interactive HTML graph export
-│   ├── retrieval/
-│   │   ├── __init__.py
-│   │   ├── embedder.py        # SentenceBERT node/edge/question encoding
-│   │   └── pcst_retriever.py  # PCST optimization pruning
-│   ├── decoding/
-│   │   ├── __init__.py
-│   │   ├── kg_trie.py         # Prefix Trie built from tokenized KG paths
-│   │   ├── constrained_llm.py # HF LogitsProcessor + Llama-3-8B path generation
-│   │   └── final_reasoner.py  # GPT-4o-mini final answer deduction
-│   ├── baselines/
-│   │   ├── __init__.py
-│   │   ├── llm_only.py        # Zero-shot & CoT without KG
-│   │   └── standard_rag.py    # Top-k triple retrieval via SentenceBERT
-│   └── evaluation/
-│       ├── __init__.py
-│       └── metrics.py         # Hit@1, F1, Faithful Reasoning Ratio, Subgraph Recall, Latency
+│   ├── utils/                 # `device.py` (CUDA -> MPS -> CPU) & `types.py` contracts
+│   ├── acquisition/           # WebQSP/CWQ HF loader, Wikidata SPARQL, PyVis HTML export
+│   ├── retrieval/             # SentenceBERT `GraphEmbedder` & `PCSTRetriever`
+│   ├── decoding/              # `KGTrie`, `ConstrainedPathGenerator`, `FinalAnswerReasoner`
+│   ├── baselines/             # `llm_only.py`, `standard_rag.py`, `rog.py`
+│   └── evaluation/            # Hit@1, F1, Faithfulness, Answer-Path Recall, Latency
 ├── scripts/
-│   ├── verify_setup.py        # End-to-end smoke test for packages, GPU, and dummy pipeline
-│   └── run_pipeline.py        # CLI entry point
+│   ├── verify_setup.py        # Smoke test for dependencies, device, and KGTrie masking
+│   ├── run_pipeline.py        # Single/multi-mode CLI entry point + PyVis HTML export
+│   ├── eval_retrieval.py      # Fast SentenceBERT + PCST recall benchmark (no LLM needed)
+│   ├── eval_baselines.py      # Crash-safe JSONL batch evaluator (`--mode all --resume`)
+│   ├── analyze_errors.py      # Automated Checkpoint 2 tables, 5-bucket error analysis & cases
+│   └── debug_pcst.py          # Diagnostic inspection of PCST prizes/costs
 └── tests/
-    └── test_interfaces.py     # Pytest unit test for data contracts and KGTrie
+    └── test_interfaces.py     # Pytest suite covering data contracts, BFS Trie, baselines & errors
 ```
 
 ---
 
 ## 3. Environment Setup
 
-Compatible with **NVIDIA GPUs (`cuda`)**, **Apple Silicon (`mps`)**, and **CPU** on Python 3.11.
+Compatible with **NVIDIA GPUs (`cuda` / Google Colab)**, **Apple Silicon (`mps`)**, and **CPU** on Python 3.11.
 
-### Option A: Conda
-```bash
-conda env create -f environment.yml
-conda activate kl-hybrid-gcr
-```
-
-### Option B: `uv` or `venv` + `pip`
 ```bash
 uv venv --python 3.11 .venv
 source .venv/bin/activate
 uv pip install -r requirements.txt
 ```
 
-### Environment Variables
-Create a `.env` file at the repository root when running live LLM APIs or gated Hugging Face models:
+### Hugging Face Authentication (for gated `meta-llama/Meta-Llama-3-8B-Instruct`)
+No OpenAI API key is required — all stages share `Meta-Llama-3-8B-Instruct` in GPU VRAM by default (`OPENAI_API_KEY` is optional only if overriding with `--openai-model gpt-4o-mini`). Set `HF_TOKEN` in `.env` or log in via `huggingface_hub` on Colab:
 ```ini
-OPENAI_API_KEY=sk-...
 HF_TOKEN=hf_...
 ```
 
 ---
 
-## 4. Verification & Usage
+## 4. Verification, Evaluation & Error Analysis
 
-### Run Setup Verification & Unit Tests
+### 1. Local Verification & Unit Tests
 ```bash
 python scripts/verify_setup.py
 pytest
+python scripts/run_pipeline.py --source mock --mode all --use-mock-models
 ```
 
-### Run the Pipeline CLI
+### 2. PCST Retrieval Evaluation (Runs Locally on CPU/MPS — No LLM Needed)
 ```bash
-# End-to-end smoke run using mock models & synthetic KG sample
-python scripts/run_pipeline.py --source mock --mode hybrid --use-mock-models
+python scripts/eval_retrieval.py --source webqsp --max-samples 200
+python scripts/eval_retrieval.py --source cwq --max-samples 200
+```
 
-# Export an interactive PyVis HTML visualization of the pruned subgraph & reasoning paths
-python scripts/run_pipeline.py --source mock --mode hybrid --use-mock-models --export-html outputs/demo_subgraph.html
+### 3. Full Benchmark Evaluation Across All 6 Modes (Colab GPU, Crash-Safe `--resume`)
+```bash
+# Evaluate all 6 modes on WebQSP & CWQ (incremental JSONL + --resume)
+python scripts/eval_baselines.py --mode all --source webqsp --max-samples 100 --resume --out-dir outputs
+python scripts/eval_baselines.py --mode all --source cwq --max-samples 100 --resume --out-dir outputs
+```
 
-# Run baselines (standard_rag, full_gcr, llm_only_zero_shot, llm_only_cot)
-python scripts/run_pipeline.py --source mock --mode standard_rag --use-mock-models
+### 4. Generate Checkpoint 2 Comparison Tables & Error Analysis Report
+```bash
+python scripts/analyze_errors.py --input-dir outputs --source webqsp
+python scripts/analyze_errors.py --input-dir outputs --source cwq
+```
+
+### 5. Live Wikidata Open-World Demo & Interactive PyVis Visualization
+```bash
+python scripts/run_pipeline.py --source wikidata --mode hybrid --export-html outputs/wikidata_demo.html
 ```
 
 ---
@@ -143,4 +132,3 @@ python scripts/run_pipeline.py --source mock --mode standard_rag --use-mock-mode
 2. X. He et al., *G-Retriever: Retrieval-Augmented Generation for Textual Graph Understanding and Question Answering*, NeurIPS 2024.
 3. L. Chen et al., *Plan-on-Graph: Self-Correcting Adaptive Planning of Large Language Model on Knowledge Graphs*, NeurIPS 2024.
 4. L. Luo et al., *Reasoning on Graphs: Faithful and Interpretable Large Language Model Reasoning*, ICLR 2024.
-

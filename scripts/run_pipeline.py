@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entry point for the 3-stage Hybrid PCST + GCR KGQA pipeline and baselines."""
+"""CLI entry point for the 3-stage Hybrid PCST + GCR KGQA pipeline and all baselines."""
 
 from __future__ import annotations
 
@@ -22,11 +22,14 @@ from src.acquisition.dataset_loader import BenchmarkDatasetLoader, load_mock_sub
 from src.acquisition.sparql_client import WikidataSPARQLClient
 from src.acquisition.visualizer import export_subgraph_html
 from src.baselines.llm_only import LLMOnlyBaseline
+from src.baselines.rog import RoGBaseline
 from src.baselines.standard_rag import StandardRAGBaseline
 from src.decoding.constrained_llm import ConstrainedPathGenerator
 from src.decoding.final_reasoner import FinalAnswerReasoner
 from src.evaluation.metrics import (
+    check_gold_in_paths,
     compute_answer_path_recall,
+    compute_entity_pair_faithfulness,
     compute_f1,
     compute_faithful_reasoning_ratio,
     compute_hit_at_1,
@@ -41,6 +44,7 @@ ALL_MODES: tuple[str, ...] = (
     "llm_only_zero_shot",
     "llm_only_cot",
     "standard_rag",
+    "rog",
     "full_gcr",
     "hybrid",
 )
@@ -87,6 +91,24 @@ def parse_args() -> argparse.Namespace:
         help="Use lightweight deterministic mock embedder/LLMs instead of downloading weights.",
     )
     parser.add_argument(
+        "--wikidata-question",
+        type=str,
+        default="What is the capital of Portugal?",
+        help="Custom open-world question when --source wikidata is selected.",
+    )
+    parser.add_argument(
+        "--wikidata-entities",
+        type=str,
+        default="Q45",
+        help="Comma-separated Wikidata QIDs or labels (e.g., 'Q45' or 'Coimbra').",
+    )
+    parser.add_argument(
+        "--wikidata-answers",
+        type=str,
+        default="Lisbon",
+        help="Optional comma-separated gold answers for Wikidata evaluation.",
+    )
+    parser.add_argument(
         "--export-html",
         type=str,
         default=None,
@@ -106,6 +128,9 @@ def acquire_subgraphs(
     cfg: dict[str, Any],
     max_samples: int,
     use_mock: bool,
+    wikidata_question: str = "What is the capital of Portugal?",
+    wikidata_entities: list[str] | None = None,
+    wikidata_answers: list[str] | None = None,
 ) -> list[SubgraphData]:
     """Stage 1: Acquire L-hop subgraphs from mock data, HF benchmarks, or Wikidata SPARQL."""
     acq_cfg = cfg.get("acquisition", {})
@@ -131,14 +156,16 @@ def acquire_subgraphs(
             timeout_sec=int(sparql_cfg.get("timeout_sec", 30)),
             max_triples_per_hop=int(sparql_cfg.get("max_triples_per_hop", 50)),
         )
+        seeds = wikidata_entities or ["Q45"]
+        golds = wikidata_answers if wikidata_answers is not None else ["Lisbon"]
         return [
             client.fetch_l_hop_subgraph(
                 question_id="wikidata_001",
-                question="What is the capital of Portugal?",
-                seed_entities=["Q45"],
+                question=wikidata_question,
+                seed_entities=seeds,
                 num_hops=int(acq_cfg.get("max_hops", 2)),
                 use_mock=use_mock,
-                a_entities=["Lisbon"],
+                a_entities=golds,
             )
         ]
 
@@ -156,11 +183,16 @@ def main() -> int:
     device = get_device()
 
     source = args.source or cfg.get("acquisition", {}).get("source", "mock")
+    wd_entities = [s.strip() for s in args.wikidata_entities.split(",") if s.strip()]
+    wd_answers = [s.strip() for s in args.wikidata_answers.split(",") if s.strip()]
     subgraphs = acquire_subgraphs(
         source=source,
         cfg=cfg,
         max_samples=args.max_samples,
         use_mock=args.use_mock_models,
+        wikidata_question=args.wikidata_question,
+        wikidata_entities=wd_entities,
+        wikidata_answers=wd_answers,
     )
 
     ret_cfg = cfg.get("retrieval", {})
@@ -169,6 +201,7 @@ def main() -> int:
     pgen_cfg = dec_cfg.get("path_generator", {})
     fres_cfg = dec_cfg.get("final_reasoner", {})
     base_cfg = cfg.get("baselines", {})
+    rog_cfg = base_cfg.get("rog", {})
 
     embedder = GraphEmbedder(
         model_name=ret_cfg.get("embedder_model", "sentence-transformers/all-MiniLM-L6-v2"),
@@ -178,9 +211,9 @@ def main() -> int:
     )
     pcst_retriever = PCSTRetriever(
         embedder=embedder,
-        topk_nodes=int(pcst_cfg.get("topk_nodes", 25)),
-        topk_edges=int(pcst_cfg.get("topk_edges", 25)),
-        base_edge_cost=float(pcst_cfg.get("base_edge_cost", 0.5)),
+        topk_nodes=int(pcst_cfg.get("topk_nodes", 50)),
+        topk_edges=int(pcst_cfg.get("topk_edges", 50)),
+        base_edge_cost=float(pcst_cfg.get("base_edge_cost", 0.2)),
         anchor_prize=float(pcst_cfg.get("anchor_prize", 4.0)),
         num_clusters=int(pcst_cfg.get("num_clusters", 1)),
         pruning=str(pcst_cfg.get("pruning", "gw")),
@@ -188,12 +221,13 @@ def main() -> int:
     path_generator = ConstrainedPathGenerator(
         model_name=pgen_cfg.get("model_name", "meta-llama/Meta-Llama-3-8B-Instruct"),
         max_path_hops=int(pgen_cfg.get("max_path_hops", 2)),
-        max_paths_in_trie=int(pgen_cfg.get("max_paths_in_trie", 512)),
-        num_beams=int(pgen_cfg.get("num_beams", 3)),
+        max_paths_in_trie=int(pgen_cfg.get("max_paths_in_trie", 1024)),
+        num_beams=int(pgen_cfg.get("num_beams", 5)),
         max_new_tokens=int(pgen_cfg.get("max_new_tokens", 64)),
         device=device,
         use_mock=args.use_mock_models,
     )
+    full_gcr_max_paths = int(pgen_cfg.get("full_gcr_max_paths", 4096))
     final_reasoner = FinalAnswerReasoner(
         model_name=fres_cfg.get("model_name", "meta-llama/Meta-Llama-3-8B-Instruct"),
         temperature=float(fres_cfg.get("temperature", 0.0)),
@@ -205,11 +239,11 @@ def main() -> int:
     modes_to_run = list(ALL_MODES) if args.mode == "all" else [args.mode]
 
     # Pre-warm models before timed per-sample inference so download/load time is excluded
-    if any(m in {"hybrid", "standard_rag"} for m in modes_to_run):
+    if any(m in {"hybrid", "standard_rag", "rog"} for m in modes_to_run):
         embedder.warmup()
     if any(m in {"hybrid", "full_gcr"} for m in modes_to_run):
         path_generator.warmup()
-    if any(m in {"hybrid", "full_gcr", "standard_rag"} for m in modes_to_run):
+    if any(m in {"hybrid", "full_gcr", "standard_rag", "rog"} for m in modes_to_run):
         final_reasoner.warmup()
 
     all_mode_summaries: dict[str, dict[str, Any]] = {}
@@ -221,6 +255,11 @@ def main() -> int:
         f1s: list[float] = []
         faithfulness_scores: list[float] = []
         recalls: list[float] = []
+        trie_node_counts: list[int] = []
+
+        llm_only = None
+        rog_runner = None
+        rag_runner = None
 
         if current_mode in {"llm_only_zero_shot", "llm_only_cot"}:
             llm_mode = "cot" if current_mode.endswith("cot") else "zero_shot"
@@ -233,33 +272,76 @@ def main() -> int:
                 use_mock=args.use_mock_models,
             )
             llm_only.warmup()
+        elif current_mode == "rog":
+            rog_runner = RoGBaseline(
+                model_name=pgen_cfg.get("model_name", "meta-llama/Meta-Llama-3-8B-Instruct"),
+                embedder=embedder,
+                reasoner=final_reasoner,
+                max_path_hops=int(rog_cfg.get("max_path_hops", 2)),
+                num_plans=int(rog_cfg.get("num_plans", 3)),
+                max_grounded_paths=int(rog_cfg.get("max_grounded_paths", 15)),
+                device=device,
+                use_mock=args.use_mock_models,
+            )
+            rog_runner.warmup()
+        elif current_mode == "standard_rag":
+            rag_runner = StandardRAGBaseline(
+                embedder=embedder,
+                reasoner=final_reasoner,
+                top_k=int(base_cfg.get("standard_rag", {}).get("top_k", 10)),
+            )
 
         for idx, full_subgraph in enumerate(subgraphs):
             t0 = time.perf_counter()
             active_subgraph = full_subgraph
+            trie_nodes = 0
+            trie_seqs = 0
+            trie_ms = 0.0
 
             if current_mode == "hybrid":
                 active_subgraph = pcst_retriever.retrieve(full_subgraph)
                 paths = path_generator.generate_paths(active_subgraph)
+                trie_nodes = int(path_generator.last_stats.get("trie_nodes", 0))
+                trie_seqs = int(path_generator.last_stats.get("trie_sequences", 0))
+                trie_ms = float(path_generator.last_stats.get("trie_build_ms", 0.0))
                 prior_ms = (time.perf_counter() - t0) * 1000.0
                 result = final_reasoner.deduce_answer(
                     active_subgraph, paths, prior_latency_ms=prior_ms
                 )
             elif current_mode == "full_gcr":
-                paths = path_generator.generate_paths(full_subgraph)
+                paths = path_generator.generate_paths(
+                    full_subgraph, max_paths_override=full_gcr_max_paths
+                )
+                trie_nodes = int(path_generator.last_stats.get("trie_nodes", 0))
+                trie_seqs = int(path_generator.last_stats.get("trie_sequences", 0))
+                trie_ms = float(path_generator.last_stats.get("trie_build_ms", 0.0))
                 prior_ms = (time.perf_counter() - t0) * 1000.0
                 result = final_reasoner.deduce_answer(
                     full_subgraph, paths, prior_latency_ms=prior_ms
                 )
             elif current_mode == "standard_rag":
-                rag = StandardRAGBaseline(
-                    embedder=embedder,
-                    reasoner=final_reasoner,
-                    top_k=int(base_cfg.get("standard_rag", {}).get("top_k", 10)),
+                assert rag_runner is not None
+                result = rag_runner.answer(full_subgraph)
+                active_subgraph = SubgraphData(
+                    question_id=full_subgraph.question_id,
+                    question=full_subgraph.question,
+                    q_entities=full_subgraph.q_entities,
+                    a_entities=full_subgraph.a_entities,
+                    triples=rag_runner.last_retrieved_triples,
                 )
-                result = rag.answer(full_subgraph)
+            elif current_mode == "rog":
+                assert rog_runner is not None
+                result = rog_runner.answer(full_subgraph)
             elif current_mode in {"llm_only_zero_shot", "llm_only_cot"}:
+                assert llm_only is not None
                 result = llm_only.answer(full_subgraph)
+                active_subgraph = SubgraphData(
+                    question_id=full_subgraph.question_id,
+                    question=full_subgraph.question,
+                    q_entities=full_subgraph.q_entities,
+                    a_entities=full_subgraph.a_entities,
+                    triples=[],
+                )
             else:
                 raise ValueError(f"Unknown mode: {current_mode}")
 
@@ -267,17 +349,22 @@ def main() -> int:
             hit = compute_hit_at_1(result.final_answer, full_subgraph.a_entities)
             f1 = compute_f1(result.final_answer, full_subgraph.a_entities)
             faith = compute_faithful_reasoning_ratio(result.generated_paths, full_subgraph)
+            pair_faith = compute_entity_pair_faithfulness(result.generated_paths, full_subgraph)
+            rec_full = compute_answer_path_recall(full_subgraph)
             rec = compute_answer_path_recall(active_subgraph)
+            gold_in_paths = check_gold_in_paths(result.generated_paths, full_subgraph.a_entities)
 
             hits.append(hit)
             f1s.append(f1)
             faithfulness_scores.append(faith)
             recalls.append(rec)
+            trie_node_counts.append(trie_nodes)
 
             sample_records.append(
                 {
                     "question_id": full_subgraph.question_id,
                     "question": full_subgraph.question,
+                    "q_entities": full_subgraph.q_entities,
                     "gold_answers": full_subgraph.a_entities,
                     "predicted_answer": result.final_answer,
                     "generated_paths": [
@@ -285,10 +372,16 @@ def main() -> int:
                     ],
                     "triples_in": len(full_subgraph.triples),
                     "triples_active": len(active_subgraph.triples),
+                    "trie_sequences": trie_seqs,
+                    "trie_nodes": trie_nodes,
+                    "trie_build_ms": trie_ms,
                     "hit_at_1": hit,
                     "f1": f1,
                     "faithful_reasoning_ratio": faith,
+                    "entity_pair_faithfulness": pair_faith,
+                    "recall_full": rec_full,
                     "answer_path_recall": rec,
+                    "gold_in_paths": gold_in_paths,
                     "latency_ms": result.latency_ms,
                 }
             )
@@ -305,6 +398,7 @@ def main() -> int:
             print(f"Gold Answers  : {full_subgraph.a_entities}")
             print(
                 f"Triples (in->active): {len(full_subgraph.triples)} -> {len(active_subgraph.triples)}"
+                + (f" | Trie nodes: {trie_nodes}" if trie_nodes else "")
             )
             print(f"Predicted     : {result.final_answer}")
             print(f"Paths Count   : {len(result.generated_paths)}")
@@ -325,6 +419,7 @@ def main() -> int:
                 "f1": sum(f1s) / n,
                 "faithful_reasoning_ratio": sum(faithfulness_scores) / n,
                 "answer_path_recall": sum(recalls) / n,
+                "mean_trie_nodes": sum(trie_node_counts) / n,
                 "mean_latency_ms": latency_stats["mean_ms"],
                 "median_latency_ms": latency_stats["median_ms"],
                 "samples": sample_records,
@@ -338,24 +433,27 @@ def main() -> int:
             print(f"  F1                        : {summary['f1']:.4f}")
             print(f"  Faithful Reasoning Ratio  : {summary['faithful_reasoning_ratio']:.4f}")
             print(f"  Answer-Path Recall        : {summary['answer_path_recall']:.4f}")
+            if summary["mean_trie_nodes"] > 0:
+                print(f"  Mean KGTrie Nodes         : {summary['mean_trie_nodes']:.1f}")
             print(f"  Mean Latency (ms)         : {summary['mean_latency_ms']:.2f}")
 
     if len(all_mode_summaries) > 1:
-        print("\n" + "=" * 88)
+        print("\n" + "=" * 100)
         print(f"Comparison Table across Modes (source={source}, N={len(subgraphs)})")
-        print("=" * 88)
+        print("=" * 100)
         print(
-            f"{'Mode':<22} | {'Hit@1':>8} | {'F1':>8} | {'Faithful':>10} | "
-            f"{'Recall':>8} | {'Mean ms':>10}"
+            f"{'Mode':<20} | {'Hit@1':>7} | {'F1':>7} | {'Faithful':>9} | "
+            f"{'Recall':>7} | {'TrieNodes':>9} | {'Mean ms':>9}"
         )
-        print("-" * 88)
+        print("-" * 100)
         for m_name, m_sum in all_mode_summaries.items():
             print(
-                f"{m_name:<22} | {m_sum['hit_at_1']:>8.4f} | {m_sum['f1']:>8.4f} | "
-                f"{m_sum['faithful_reasoning_ratio']:>10.4f} | "
-                f"{m_sum['answer_path_recall']:>8.4f} | {m_sum['mean_latency_ms']:>10.2f}"
+                f"{m_name:<20} | {m_sum['hit_at_1']:>7.4f} | {m_sum['f1']:>7.4f} | "
+                f"{m_sum['faithful_reasoning_ratio']:>9.4f} | "
+                f"{m_sum['answer_path_recall']:>7.4f} | "
+                f"{m_sum['mean_trie_nodes']:>9.1f} | {m_sum['mean_latency_ms']:>9.2f}"
             )
-        print("=" * 88)
+        print("=" * 100)
 
     if args.output_json:
         out_path = Path(args.output_json).expanduser().resolve()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
@@ -26,10 +27,16 @@ class KGTrie:
         """Initialize an empty token-level prefix Trie."""
         self._root = _TrieNode()
         self._num_sequences = 0
+        self._num_nodes = 1
 
     def __len__(self) -> int:
         """Return the number of distinct sequences inserted into the Trie."""
         return self._num_sequences
+
+    @property
+    def num_nodes(self) -> int:
+        """Return total number of prefix nodes allocated in the Trie."""
+        return self._num_nodes
 
     def insert(self, token_ids: list[int]) -> None:
         """Insert a tokenized KG path sequence into the prefix Trie.
@@ -42,6 +49,7 @@ class KGTrie:
             tok = int(token_id)
             if tok not in node.children:
                 node.children[tok] = _TrieNode()
+                self._num_nodes += 1
             node = node.children[tok]
 
         if not node.is_end:
@@ -181,19 +189,23 @@ def parse_reasoning_path(path_text: str) -> list[Triple]:
 def enumerate_kg_paths(
     subgraph: SubgraphData,
     max_hops: int = 2,
-    max_paths: int = 512,
+    max_paths: int = 1024,
 ) -> list[list[Triple]]:
-    """Enumerate valid simple multi-hop KG paths starting from `q_entities` (or all heads).
+    """Enumerate valid simple multi-hop KG paths via BFS from `q_entities` (or all heads).
+
+    Uses Breadth-First Search (as in GCR, Luo et al., ICML 2025) so all 1-hop
+    neighborhood paths around topic entities are indexed before 2-hop expansions
+    can exhaust `max_paths`.
 
     Args:
-        subgraph: Source `SubgraphData` (typically pruned by `PCSTRetriever`).
+        subgraph: Source `SubgraphData` (pruned by `PCSTRetriever` or full L-hop KG).
         max_hops: Maximum reasoning path length $L$.
         max_paths: Safety cap on total enumerated paths.
 
     Returns:
         list[list[Triple]]: Valid KG paths grounded strictly in `subgraph.triples`.
     """
-    if not subgraph.triples or max_hops < 1:
+    if not subgraph.triples or max_hops < 1 or max_paths < 1:
         return []
 
     outgoing: dict[str, list[Triple]] = {}
@@ -207,43 +219,47 @@ def enumerate_kg_paths(
         seed_entities = list(outgoing.keys())
 
     paths: list[list[Triple]] = []
+    seen_paths: set[tuple[Triple, ...]] = set()
+    queue: deque[tuple[str, list[Triple], frozenset[str]]] = deque()
 
-    def _dfs(current_entity: str, current_path: list[Triple], visited: set[str]) -> None:
-        if len(paths) >= max_paths:
-            return
-        if current_path:
-            paths.append(list(current_path))
+    for seed in seed_entities:
+        queue.append((seed, [], frozenset({seed})))
+
+    while queue and len(paths) < max_paths:
+        current_entity, current_path, visited = queue.popleft()
         if len(current_path) >= max_hops:
-            return
+            continue
 
         # Traverse forward directed triples from current_entity
         for triple in outgoing.get(current_entity, []):
             if triple.tail not in visited:
-                visited.add(triple.tail)
-                current_path.append(triple)
-                _dfs(triple.tail, current_path, visited)
-                current_path.pop()
-                visited.remove(triple.tail)
-                if len(paths) >= max_paths:
-                    return
+                next_path = [*current_path, triple]
+                key = tuple(next_path)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    paths.append(next_path)
+                    if len(paths) >= max_paths:
+                        break
+                if len(next_path) < max_hops:
+                    queue.append((triple.tail, next_path, visited | {triple.tail}))
+
+        if len(paths) >= max_paths:
+            break
 
         # Also traverse incoming triples (preserving original Triple for 100% KG faithfulness)
         for triple in incoming_inverted.get(current_entity, []):
             if triple.head not in visited:
-                visited.add(triple.head)
-                current_path.append(triple)
-                _dfs(triple.head, current_path, visited)
-                current_path.pop()
-                visited.remove(triple.head)
-                if len(paths) >= max_paths:
-                    return
+                next_path = [*current_path, triple]
+                key = tuple(next_path)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    paths.append(next_path)
+                    if len(paths) >= max_paths:
+                        break
+                if len(next_path) < max_hops:
+                    queue.append((triple.head, next_path, visited | {triple.head}))
 
-    for seed in seed_entities:
-        _dfs(seed, [], {seed})
-        if len(paths) >= max_paths:
-            break
-
-    # If q_entities only had incoming edges, include 1-hop incoming triples so Trie is non-empty
+    # Fallback if no paths were collected
     if not paths:
         for triple in subgraph.triples[:max_paths]:
             paths.append([triple])

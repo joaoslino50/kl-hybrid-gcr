@@ -205,6 +205,54 @@ def compute_path_level_faithfulness(
     return valid_path_count / len(non_empty_paths)
 
 
+def compute_entity_pair_faithfulness(
+    generated_paths: Sequence[Sequence[Triple]],
+    ground_truth_subgraph: SubgraphData,
+) -> float:
+    """Compute share of generated `(head, tail)` hops connected by any relation in the KG.
+
+    Useful as a schema-agnostic companion to `compute_faithful_reasoning_ratio` when
+    evaluating parametric CoT baselines (`llm_only_cot`) that cannot know internal
+    Freebase relation identifiers (e.g., `'location.country.capital'`).
+    """
+    all_generated_triples: list[Triple] = [
+        triple for path in generated_paths for triple in path
+    ]
+    if not all_generated_triples:
+        return 0.0
+
+    norm_pairs: set[tuple[str, str]] = set()
+    for triple in ground_truth_subgraph.triples:
+        nh, nt = normalize_answer(triple.head), normalize_answer(triple.tail)
+        if nh and nt:
+            norm_pairs.add((nh, nt))
+            norm_pairs.add((nt, nh))
+
+    grounded = sum(
+        1
+        for triple in all_generated_triples
+        if (normalize_answer(triple.head), normalize_answer(triple.tail)) in norm_pairs
+    )
+    return grounded / len(all_generated_triples)
+
+
+def check_gold_in_paths(
+    generated_paths: Sequence[Sequence[Triple]],
+    gold_answers: Sequence[str],
+) -> bool:
+    """Return True if any head or tail entity in `generated_paths` matches a gold answer."""
+    cleaned_golds = [g.strip() for g in gold_answers if g and g.strip()]
+    if not cleaned_golds or not generated_paths:
+        return False
+
+    for path in generated_paths:
+        for triple in path:
+            for candidate in (triple.tail, triple.head):
+                if any(_entity_matches(candidate, gold) for gold in cleaned_golds):
+                    return True
+    return False
+
+
 def compute_answer_path_recall(
     pruned_subgraph: SubgraphData,
     directed: bool = False,

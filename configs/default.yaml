@@ -37,8 +37,9 @@ decoding:
   path_generator:
     model_name: "meta-llama/Meta-Llama-3-8B-Instruct"
     max_path_hops: 2
-    max_paths_in_trie: 512
-    num_beams: 3
+    max_paths_in_trie: 1024
+    full_gcr_max_paths: 4096
+    num_beams: 5
     max_new_tokens: 64
   final_reasoner:
     model_name: "meta-llama/Meta-Llama-3-8B-Instruct"
@@ -51,6 +52,10 @@ baselines:
     mode: "cot"  # "zero_shot" | "cot"
   standard_rag:
     top_k: 10
+  rog:
+    num_plans: 3
+    max_path_hops: 2
+    max_grounded_paths: 15
 
 evaluation:
   metrics:
@@ -59,4 +64,3 @@ evaluation:
     - "faithful_reasoning_ratio"
     - "answer_path_recall"
     - "latency_ms"
-
